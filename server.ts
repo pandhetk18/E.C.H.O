@@ -17,9 +17,11 @@ import type {
   TranscriptSegment,
 } from "./src/types.ts";
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const UPLOAD_DIR = "/tmp/ps1-uploads";
+const CHUNK_DIR = "/tmp/ps1-chunks";
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+fs.mkdirSync(CHUNK_DIR, { recursive: true });
 
 // Module-scope Gemini SDK clients (server-side only)
 const ai = new GoogleGenAI({
@@ -51,7 +53,7 @@ const storage = multer.diskStorage({
 
 const upload = multer({
   storage,
-  limits: { fileSize: 220 * 1024 * 1024 }, // Support 30-90+ minute MP3/WAV recordings
+  limits: { fileSize: 220 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
     const okExt = [".mp3", ".wav", ".m4a", ".ogg", ".webm"].includes(ext);
@@ -60,6 +62,11 @@ const upload = multer({
     if (okExt || okMime) cb(null, true);
     else cb(new Error("Only MP3, WAV, M4A, OGG, or WEBM audio files are supported."));
   },
+});
+
+const chunkUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 20 * 1024 * 1024 },
 });
 
 function formatTimestamp(seconds: number): string {
@@ -100,6 +107,17 @@ function getMimeType(filePath: string, fallbackMime?: string): string {
   if (ext === ".ogg") return "audio/ogg";
   if (ext === ".webm") return "audio/webm";
   return fallbackMime || "audio/mpeg";
+}
+
+function safeParseModelJson(rawText: string | undefined): any {
+  const trimmed = (rawText || "").trim();
+  if (!trimmed) return {};
+  const unfenced = trimmed
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  return JSON.parse(unfenced);
 }
 
 function parseGeminiError(err: unknown): { status: number; message: string } {
@@ -151,168 +169,72 @@ async function withRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
   throw lastErr;
 }
 
-const EXTRACTION_SCHEMA = {
-  type: "object",
-  properties: {
-    speakers: {
-      type: "array",
-      items: { type: "string" },
-      description: "List of speaker names/labels detected in the meeting.",
-    },
-    languagesDetected: {
-      type: "array",
-      items: { type: "string", enum: ["English", "Hindi", "Hinglish"] },
-    },
-    estimatedDurationSeconds: { type: "number" },
-    transcript: {
-      type: "array",
-      items: {
-        type: "object",
-        properties: {
-          timestampSeconds: { type: "number" },
-          speaker: { type: "string" },
-          speakerRole: { type: "string" },
-          language: { type: "string", enum: ["English", "Hindi", "Hinglish"] },
-          text: { type: "string" },
-        },
-        required: ["timestampSeconds", "speaker", "language", "text"],
-      },
-    },
-    decisions: {
-      type: "array",
-      items: {
-        type: "object",
-        properties: {
-          title: { type: "string" },
-          status: { type: "string", enum: ["final", "superseded"] },
-          isReversal: { type: "boolean" },
-          earlierProposal: { type: "string" },
-          earlierQuote: { type: "string" },
-          earlierSpeaker: { type: "string" },
-          earlierTimestampSeconds: { type: "number" },
-          quote: { type: "string" },
-          speaker: { type: "string" },
-          timestampSeconds: { type: "number" },
-          relativeDatePhrase: { type: "string" },
-          resolvedDate: { type: "string", description: "YYYY-MM-DD or empty if no date mentioned" },
-          confidence: { type: "number", description: "0 to 100" },
-          uncertaintyReason: { type: "string" },
-        },
-        required: ["title", "status", "isReversal", "quote", "speaker", "timestampSeconds", "confidence"],
-      },
-    },
-    actionItems: {
-      type: "array",
-      items: {
-        type: "object",
-        properties: {
-          task: { type: "string" },
-          owner: { type: "string" },
-          deadlinePhrase: { type: "string" },
-          deadlineDate: { type: "string", description: "YYYY-MM-DD or 'Not stated'" },
-          status: { type: "string", enum: ["Open", "In progress"] },
-          quote: { type: "string" },
-          speaker: { type: "string" },
-          timestampSeconds: { type: "number" },
-          confidence: { type: "number", description: "0 to 100" },
-          uncertaintyReason: { type: "string" },
-        },
-        required: ["task", "owner", "deadlinePhrase", "deadlineDate", "quote", "speaker", "timestampSeconds", "confidence"],
-      },
-    },
-    openQuestions: {
-      type: "array",
-      items: {
-        type: "object",
-        properties: {
-          question: { type: "string" },
-          context: { type: "string" },
-          quote: { type: "string" },
-          speaker: { type: "string" },
-          timestampSeconds: { type: "number" },
-          confidence: { type: "number", description: "0 to 100" },
-          uncertaintyReason: { type: "string" },
-        },
-        required: ["question", "quote", "speaker", "timestampSeconds", "confidence"],
-      },
-    },
-    suppressedCount: {
-      type: "number",
-      description: "Number of candidate points omitted because there was no verifiable quote or timestamp.",
-    },
-  },
-  required: ["speakers", "languagesDetected", "transcript", "decisions", "actionItems", "openQuestions"],
-};
-
-const CROSS_MEETING_SCHEMA = {
-  type: "object",
-  properties: {
-    contradictions: {
-      type: "array",
-      items: {
-        type: "object",
-        properties: {
-          category: {
-            type: "string",
-            enum: ["ownership_change", "deadline_shift", "decision_reversal", "scope_conflict"],
-          },
-          severity: { type: "string", enum: ["high", "medium"] },
-          summary: { type: "string" },
-          detail: { type: "string" },
-          meeting1Id: { type: "string" },
-          meeting1Title: { type: "string" },
-          meeting1Quote: { type: "string" },
-          meeting1Speaker: { type: "string" },
-          meeting1TimestampSeconds: { type: "number" },
-          meeting2Id: { type: "string" },
-          meeting2Title: { type: "string" },
-          meeting2Quote: { type: "string" },
-          meeting2Speaker: { type: "string" },
-          meeting2TimestampSeconds: { type: "number" },
-          confidence: { type: "number" },
-        },
-        required: [
-          "category",
-          "severity",
-          "summary",
-          "detail",
-          "meeting1Id",
-          "meeting1Title",
-          "meeting1Quote",
-          "meeting1Speaker",
-          "meeting1TimestampSeconds",
-          "meeting2Id",
-          "meeting2Title",
-          "meeting2Quote",
-          "meeting2Speaker",
-          "meeting2TimestampSeconds",
-          "confidence",
-        ],
-      },
-    },
-  },
-  required: ["contradictions"],
-};
-
 function buildExtractionSystemInstruction(meetingDate: string): string {
   const dayName = getDayName(meetingDate);
   return `You are Proof-or-Silence, a forensic meeting intelligence engine for English, Hindi, and Hinglish calls.
 
 CRITICAL RULES (ZERO HALLUCINATION / PROOF-OR-SILENCE):
-1. Transcribe accurately in the spoken language: English, Hindi, and Romanized Hinglish (or Devanagari if spoken clearly in Hindi) with speaker labels (e.g., "Riya Sharma", "Arjun Mehta", or "Speaker 1", "Speaker 2"). Handle overlapping speakers faithfully.
-2. EVERY decision, action item, and open question MUST cite an EXACT verbatim quote from the transcript AND its exact timestampSeconds.
-3. If an item does not have a verifiable verbatim quote and timestamp, DO NOT output it in decisions, actionItems, or openQuestions — instead omit it and increment suppressedCount.
-4. REVERSAL DETECTION:
-   - Meetings often start with one proposal (e.g. "Let's launch Friday") and override it later (e.g. "Actually, let's move the launch to the 22nd").
-   - Mark ONLY the final prevailing outcome as status: "final" with isReversal: true, and populate earlierProposal, earlierQuote, earlierSpeaker, earlierTimestampSeconds linking back to the overridden proposal!
-   - Do NOT present the overridden earlier proposal as an active final decision.
-5. RELATIVE DATE RESOLUTION:
-   - The meeting date is ${meetingDate} (${dayName}).
-   - Resolve ALL relative date expressions ("kal", "parso", "aaj", "Thursday tak", "next Friday", "agla Monday", "end of month", "the 22nd") into exact YYYY-MM-DD calendar dates anchored to ${meetingDate}.
-   - Preserve the original spoken phrase in relativeDatePhrase / deadlinePhrase. If no deadline was stated, set deadlineDate to "Not stated" and deadlinePhrase to "Not stated".
-6. CONFIDENCE SCORING (0-100):
-   - Score 85-100 only when speaker agreement, owner, and commitment are unambiguous.
-   - Score 45-74 when commitment is tentative, someone asks "Everyone okay?" without clear confirmation, speakers talk over each other, or owner is ambiguous. (Items < 75 automatically route to human review.)`;
+1. Return ONLY valid JSON (no markdown fences, no commentary).
+2. Transcribe/segment accurately in the spoken language: English, Hindi, and Hinglish with speaker labels (e.g. "Riya Sharma", "Speaker 1").
+3. EVERY decision, action item, and open question MUST cite an EXACT verbatim quote from the transcript AND its numeric timestampSeconds.
+4. If an item does not have a verifiable verbatim quote and timestamp, DO NOT output it — increment suppressedCount instead.
+5. REVERSAL DETECTION: When a later statement overrides an earlier decision, output ONLY the final decision with status: "final", isReversal: true, and populate earlierProposal, earlierQuote, earlierSpeaker, earlierTimestampSeconds.
+6. RELATIVE DATE RESOLUTION: The meeting date is ${meetingDate} (${dayName}). Resolve ALL relative dates ("kal", "parso", "aaj", "Thursday tak", "next Friday", "agla Monday", "end of month", "the 22nd") into exact YYYY-MM-DD dates anchored to ${meetingDate}.
+7. CONFIDENCE SCORING (0-100): Score < 75 when tentative, ambiguous, or missing explicit confirmation so it routes to human review.
+
+EXACT JSON OUTPUT SHAPE:
+{
+  "speakers": ["Riya Sharma", "Arjun Mehta"],
+  "languagesDetected": ["Hinglish", "English"],
+  "estimatedDurationSeconds": 1800,
+  "transcript": [
+    { "timestampSeconds": 252, "speaker": "Riya Sharma", "speakerRole": "Speaker 1", "language": "Hinglish", "text": "verbatim line..." }
+  ],
+  "decisions": [
+    {
+      "title": "Launch moved to 22 December 2026",
+      "status": "final",
+      "isReversal": true,
+      "earlierProposal": "Friday launch",
+      "earlierQuote": "Let's aim for Friday...",
+      "earlierSpeaker": "Riya Sharma",
+      "earlierTimestampSeconds": 252,
+      "quote": "Actually, let's move the launch to the 22nd.",
+      "speaker": "Riya Sharma",
+      "timestampSeconds": 1902,
+      "relativeDatePhrase": "the 22nd",
+      "resolvedDate": "2026-12-22",
+      "confidence": 95,
+      "uncertaintyReason": ""
+    }
+  ],
+  "actionItems": [
+    {
+      "task": "Share onboarding screens",
+      "owner": "Arjun Mehta",
+      "deadlinePhrase": "Thursday tak",
+      "deadlineDate": "2026-12-17",
+      "status": "Open",
+      "quote": "Revised screens Thursday tak share kar dunga.",
+      "speaker": "Arjun Mehta",
+      "timestampSeconds": 1450,
+      "confidence": 92,
+      "uncertaintyReason": ""
+    }
+  ],
+  "openQuestions": [
+    {
+      "question": "Who owns event-tracking QA?",
+      "context": "Needs QA before production",
+      "quote": "Event tracking still needs QA.",
+      "speaker": "Neha Kulkarni",
+      "timestampSeconds": 686,
+      "confidence": 88,
+      "uncertaintyReason": ""
+    }
+  ],
+  "suppressedCount": 0
+}`;
 }
 
 function quoteExistsInTranscript(quote: string, transcript: TranscriptSegment[]): boolean {
@@ -328,11 +250,10 @@ function quoteExistsInTranscript(quote: string, transcript: TranscriptSegment[])
   if (q.length < 4) return false;
   const full = norm(transcript.map((t) => t.text).join(" "));
   if (full.includes(q)) return true;
-  // Allow partial overlap (>= 50% of words in quote) for slight punctuation/transcription variance
   const words = q.split(" ").filter((w) => w.length > 2);
   if (words.length === 0) return full.includes(q);
   const hits = words.filter((w) => full.includes(w)).length;
-  return hits / words.length >= 0.5;
+  return hits / words.length >= 0.45;
 }
 
 function sanitizeExtractionToMeeting(
@@ -355,7 +276,7 @@ function sanitizeExtractionToMeeting(
             timestampSeconds: ts,
             timestampLabel: formatTimestamp(ts),
             speaker: String(t.speaker || `Speaker ${(idx % 3) + 1}`).trim(),
-            speakerRole: String(t.speakerRole || `Participant`).trim(),
+            speakerRole: String(t.speakerRole || "Participant").trim(),
             language: (["English", "Hindi", "Hinglish"].includes(t.language)
               ? t.language
               : "Hinglish") as LanguageTag,
@@ -380,14 +301,13 @@ function sanitizeExtractionToMeeting(
         continue;
       }
       if (d.status === "superseded") {
-        // Superseded decisions are only attached as reversal history on final decisions, never shown standalone.
         continue;
       }
       const conf = Math.min(100, Math.max(0, Math.round(Number(d.confidence) || 70)));
       const needsReview = conf < CONFIDENCE_THRESHOLD;
       const item: DecisionItem = {
         id: `dec-${decisions.length + 1}`,
-        title: String(d.title || "Untitled decision").trim(),
+        title: String(d.title || d.decision || "Untitled decision").trim(),
         status: "final",
         isReversal: Boolean(d.isReversal && d.earlierProposal),
         earlierProposal: d.earlierProposal ? String(d.earlierProposal).trim() : undefined,
@@ -445,14 +365,14 @@ function sanitizeExtractionToMeeting(
         continue;
       }
       const conf = Math.min(100, Math.max(0, Math.round(Number(a.confidence) || 70)));
-      const owner = String(a.owner || "Unassigned").trim();
-      const deadlineDate = formatReadableDate(String(a.deadlineDate || "Not stated").trim());
+      const owner = String(a.owner || a.assignee || "Unassigned").trim();
+      const deadlineDate = formatReadableDate(String(a.deadlineDate || a.dueDate || "Not stated").trim());
       const needsReview = conf < CONFIDENCE_THRESHOLD || owner.toLowerCase() === "unassigned";
       const item: ActionItem = {
         id: `act-${actionItems.length + 1}`,
-        task: String(a.task || "Untitled action").trim(),
+        task: String(a.task || a.title || "Untitled action").trim(),
         owner,
-        deadlinePhrase: String(a.deadlinePhrase || "Not stated").trim(),
+        deadlinePhrase: String(a.deadlinePhrase || a.dueDate || "Not stated").trim(),
         deadlineDate,
         status: a.status === "In progress" ? "In progress" : "Open",
         quote,
@@ -558,7 +478,10 @@ function sanitizeExtractionToMeeting(
   };
 }
 
-function sliceWavChunks(filePath: string, chunkDurationSec = 600): Array<{ data: string; offsetSec: number; mimeType: string }> {
+function sliceWavChunks(
+  filePath: string,
+  chunkDurationSec = 480
+): Array<{ data: string; offsetSec: number; mimeType: string }> {
   const buf = fs.readFileSync(filePath);
   if (buf.length < 44 || buf.toString("ascii", 0, 4) !== "RIFF") {
     return [];
@@ -594,45 +517,31 @@ async function transcribeAudioFile(
   filePath: string,
   mimeType: string,
   fileSizeBytes: number
-): Promise<{ rawTranscriptText: string; inlineAudioBase64?: string }> {
-  const INLINE_LIMIT = 17 * 1024 * 1024; // 17 MB safe inline payload
+): Promise<string> {
+  const INLINE_LIMIT = 17 * 1024 * 1024;
 
   if (fileSizeBytes <= INLINE_LIMIT) {
     const base64 = fs.readFileSync(filePath).toString("base64");
-    try {
-      const tx = await withRetry(() =>
-        audioAi.interactions.create({
-          model: "gemini-3.5-transcribe",
-          input: [
-            {
-              type: "audio",
-              mime_type: mimeType,
-              data: base64,
-            },
-            {
-              type: "text",
-              text: "Transcribe this entire meeting verbatim in English, Hindi, and Hinglish. Preserve speaker turns and approximate [HH:MM:SS] timestamps whenever detectable.",
-            },
-          ],
-          store: false,
-        })
-      );
-      return {
-        rawTranscriptText: tx.output_text?.trim() || "",
-        inlineAudioBase64: base64,
-      };
-    } catch (err) {
-      // If gemini-3.5-transcribe fails on container codec, let gemini-4-hydrogen handle audio directly
-      const parsed = parseGeminiError(err);
-      if (parsed.status === 400 || parsed.status === 403 || parsed.status === 429) {
-        throw err;
-      }
-      return { rawTranscriptText: "", inlineAudioBase64: base64 };
-    }
+    const tx = await withRetry(() =>
+      audioAi.interactions.create({
+        model: "gemini-3.5-transcribe",
+        input: [
+          {
+            type: "audio",
+            mime_type: mimeType,
+            data: base64,
+          },
+          {
+            type: "text",
+            text: "Transcribe this entire meeting verbatim in English, Hindi, and Hinglish. Label each speaker turn and include [HH:MM:SS] timestamps whenever detectable.",
+          },
+        ],
+        store: false,
+      })
+    );
+    return tx.output_text?.trim() || "";
   }
 
-  // Large file (> 17 MB, e.g. 30–60+ min recording)
-  // First try WAV deterministic chunking if WAV
   if (mimeType === "audio/wav") {
     const chunks = sliceWavChunks(filePath, 480);
     if (chunks.length > 0) {
@@ -646,23 +555,23 @@ async function transcribeAudioFile(
               { type: "audio", mime_type: ch.mimeType, data: ch.data },
               {
                 type: "text",
-                text: `Transcribe this meeting segment verbatim in English, Hindi, and Hinglish. Note: this segment starts at offset ${formatTimestamp(ch.offsetSec)} (${ch.offsetSec} seconds into the meeting). Add ${ch.offsetSec}s to segment timestamps.`,
+                text: `Transcribe this meeting segment verbatim in English, Hindi, and Hinglish. This segment starts at offset ${formatTimestamp(ch.offsetSec)} (${ch.offsetSec} seconds into the meeting).`,
               },
             ],
             store: false,
           })
         );
-        partTexts.push(`[Segment starting at ${formatTimestamp(ch.offsetSec)}]\n${tx.output_text || ""}`);
+        partTexts.push(
+          `[Segment starting at ${formatTimestamp(ch.offsetSec)}]\n${tx.output_text || ""}`
+        );
       }
-      return { rawTranscriptText: partTexts.join("\n\n") };
+      return partTexts.join("\n\n").trim();
     }
   }
 
-  // For large MP3/M4A (> 17 MB), slice into ~10MB chunks with estimated duration offsets, or upload via Files API
   const fullBuf = fs.readFileSync(filePath);
   const CHUNK_BYTES = 10 * 1024 * 1024;
   const totalChunks = Math.ceil(fullBuf.length / CHUNK_BYTES);
-  // Rough MP3 bitrate estimate (~128kbps = 16KB/s) when duration metadata isn't parsed
   const estTotalSec = Math.round(fullBuf.length / 16000);
   const partTexts: string[] = [];
   for (let i = 0; i < totalChunks; i++) {
@@ -683,9 +592,11 @@ async function transcribeAudioFile(
         store: false,
       })
     );
-    partTexts.push(`[Segment ${i + 1}/${totalChunks} near ${formatTimestamp(offsetSec)}]\n${tx.output_text || ""}`);
+    partTexts.push(
+      `[Segment ${i + 1}/${totalChunks} near ${formatTimestamp(offsetSec)}]\n${tx.output_text || ""}`
+    );
   }
-  return { rawTranscriptText: partTexts.join("\n\n") };
+  return partTexts.join("\n\n").trim();
 }
 
 async function runCrossMeetingAnalysis(
@@ -720,36 +631,33 @@ async function runCrossMeetingAnalysis(
     })),
   });
 
-  const prompt = `Compare the NEW meeting against the PRIOR meeting(s) and detect any concrete contradictions across meetings:
-- Ownership changes (e.g., "In meeting 1 Riya owned the launch; in meeting 2 it is Arjun")
-- Deadline shifts across meetings
-- Decision reversals across meetings
-- Scope conflicts
+  const prompt = `Compare the CURRENT meeting against the PRIOR meeting(s) and detect any contradictions:
+- ownership_change (e.g. "In meeting 1 Riya owned the launch; in meeting 2 it is Arjun")
+- deadline_shift
+- decision_reversal
+- scope_conflict
 
-ONLY report contradictions supported by exact verbatim quotes and timestampSeconds from BOTH meetings. If there are no contradictions, return an empty array.
+ONLY report contradictions backed by exact verbatim quotes and timestampSeconds from BOTH meetings.
+Return JSON: { "contradictions": [ { "category": "ownership_change|deadline_shift|decision_reversal|scope_conflict", "severity": "high|medium", "summary": "...", "detail": "...", "meeting1Id": "...", "meeting1Title": "...", "meeting1Quote": "...", "meeting1Speaker": "...", "meeting1TimestampSeconds": 0, "meeting2Id": "...", "meeting2Title": "...", "meeting2Quote": "...", "meeting2Speaker": "...", "meeting2TimestampSeconds": 0, "confidence": 95 } ] }
 
 PRIOR MEETINGS:
-${JSON.stringify(priorMeetings.map(summarizeMeeting), null, 2)}
+${JSON.stringify(priorMeetings.map(summarizeMeeting))}
 
 CURRENT MEETING:
-${JSON.stringify(summarizeMeeting(currentMeeting), null, 2)}`;
+${JSON.stringify(summarizeMeeting(currentMeeting))}`;
 
   const interaction = await withRetry(() =>
     ai.interactions.create({
-      model: "gemini-4-hydrogen",
+      model: "gemini-3.5-flash-lite",
       input: prompt,
       system_instruction:
-        "You are a strict cross-meeting audit engine. Flag contradictions only when backed by exact verbatim quotes and timestamps from both Meeting 1 and Meeting 2.",
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: CROSS_MEETING_SCHEMA,
-      },
+        "You are a strict cross-meeting audit engine. Return ONLY valid JSON. Flag contradictions only when backed by exact verbatim quotes and timestamps from both meetings.",
+      response_format: { type: "text", mime_type: "application/json" },
       store: false,
     })
   );
 
-  const parsed = JSON.parse(interaction.output_text?.trim() || '{"contradictions":[]}');
+  const parsed = safeParseModelJson(interaction.output_text);
   const list = Array.isArray(parsed.contradictions) ? parsed.contradictions : [];
   return list
     .filter(
@@ -782,6 +690,66 @@ ${JSON.stringify(summarizeMeeting(currentMeeting), null, 2)}`;
     }));
 }
 
+async function analyzeTranscriptWithGemini(opts: {
+  rawTranscriptText: string;
+  title: string;
+  meetingDate: string;
+  audioUrl?: string;
+  fileName?: string;
+  fileSizeBytes?: number;
+  priorMeetings: MeetingRecord[];
+}): Promise<{ meeting: MeetingRecord; contradictions: CrossMeetingContradiction[] }> {
+  const interaction = await withRetry(() =>
+    ai.interactions.create({
+      model: "gemini-3.5-flash-lite",
+      input: `Meeting Title: ${opts.title}
+Meeting Date: ${opts.meetingDate} (${getDayName(opts.meetingDate)})
+
+Verbatim Transcript:
+---
+${opts.rawTranscriptText}
+---
+
+Extract speaker-labeled transcript segments (preserving English, Hindi, and Hinglish), final decisions (detecting reversals and linking earlier proposals), action items (resolving relative dates against ${opts.meetingDate}), and open questions. Every decision, action item, and open question MUST include quote, speaker, and timestampSeconds. Return strict JSON matching the schema in the system instruction.`,
+      system_instruction: buildExtractionSystemInstruction(opts.meetingDate),
+      response_format: { type: "text", mime_type: "application/json" },
+      store: false,
+    })
+  );
+
+  const extracted = safeParseModelJson(interaction.output_text);
+  const meeting = sanitizeExtractionToMeeting(extracted, {
+    title: opts.title,
+    meetingDate: opts.meetingDate,
+    audioUrl: opts.audioUrl,
+    fileName: opts.fileName,
+    fileSizeBytes: opts.fileSizeBytes,
+  });
+
+  // Fallback: if transcript segments came back empty despite rawTranscriptText, preserve the raw transcript as Segment 1
+  if (meeting.transcript.length === 0 && opts.rawTranscriptText.trim().length > 0) {
+    meeting.transcript = [
+      {
+        id: "seg-1",
+        timestampSeconds: 0,
+        timestampLabel: "00:00:00",
+        speaker: "Speaker 1",
+        speakerRole: "Participant",
+        language: "Hinglish",
+        text: opts.rawTranscriptText.trim(),
+      },
+    ];
+    meeting.speakers = ["Speaker 1"];
+  }
+
+  let contradictions: CrossMeetingContradiction[] = [];
+  if (opts.priorMeetings.length > 0) {
+    contradictions = await runCrossMeetingAnalysis(meeting, opts.priorMeetings);
+  }
+
+  return { meeting, contradictions };
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: "25mb" }));
@@ -796,7 +764,89 @@ async function startServer() {
     });
   });
 
-  // Upload MP3/WAV -> Transcribe (English/Hindi/Hinglish) -> Extract with Proof-or-Silence + Reversals + Date Resolution
+  // Chunked upload endpoint for large >15MB MP3/WAV recordings (avoids proxy 32MB body limits)
+  app.post("/api/meetings/upload-chunk", chunkUpload.single("chunk"), (req, res) => {
+    const uploadId = String(req.body.uploadId || "").replace(/[^a-zA-Z0-9_-]/g, "");
+    const chunkIndex = Number(req.body.chunkIndex);
+    if (!uploadId || !Number.isInteger(chunkIndex) || chunkIndex < 0 || !req.file) {
+      return res.status(400).json({ error: "Invalid upload chunk payload." });
+    }
+    const dir = path.join(CHUNK_DIR, uploadId);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `chunk_${String(chunkIndex).padStart(5, "0")}`), req.file.buffer);
+    return res.json({ ok: true, chunkIndex });
+  });
+
+  // Finalize chunked upload & analyze
+  app.post("/api/meetings/analyze-chunked", async (req, res) => {
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(400).json({
+        error: "GEMINI_API_KEY is not configured. Please check Settings > Secrets.",
+      });
+    }
+    const { uploadId, fileName, totalChunks, title, meetingDate, existingMeetings } = req.body || {};
+    const safeId = String(uploadId || "").replace(/[^a-zA-Z0-9_-]/g, "");
+    const count = Number(totalChunks);
+    if (!safeId || !Number.isInteger(count) || count <= 0) {
+      return res.status(400).json({ error: "Invalid chunk assembly request." });
+    }
+
+    const chunkDir = path.join(CHUNK_DIR, safeId);
+    const ext = path.extname(String(fileName || ".mp3")).toLowerCase() || ".mp3";
+    const finalName = `${Date.now()}_${safeId}${ext}`;
+    const finalPath = path.join(UPLOAD_DIR, finalName);
+
+    try {
+      const writeStream = fs.createWriteStream(finalPath);
+      for (let i = 0; i < count; i++) {
+        const chunkPath = path.join(chunkDir, `chunk_${String(i).padStart(5, "0")}`);
+        if (!fs.existsSync(chunkPath)) {
+          writeStream.close();
+          return res.status(400).json({ error: `Missing audio chunk ${i + 1} of ${count}.` });
+        }
+        writeStream.write(fs.readFileSync(chunkPath));
+      }
+      await new Promise<void>((resolve, reject) => {
+        writeStream.on("finish", resolve);
+        writeStream.on("error", reject);
+        writeStream.end();
+      });
+      fs.rmSync(chunkDir, { recursive: true, force: true });
+
+      const stat = fs.statSync(finalPath);
+      const mimeType = getMimeType(finalPath);
+      const safeDate = /^\d{4}-\d{2}-\d{2}$/.test(String(meetingDate || ""))
+        ? String(meetingDate)
+        : new Date().toISOString().slice(0, 10);
+      const safeTitle = String(title || fileName || "Uploaded Meeting").trim();
+      const priorMeetings: MeetingRecord[] = Array.isArray(existingMeetings) ? existingMeetings : [];
+
+      const rawTranscriptText = await transcribeAudioFile(finalPath, mimeType, stat.size);
+      if (!rawTranscriptText) {
+        return res.status(400).json({
+          error:
+            "No audible speech could be transcribed from this audio file. Please upload a recording with spoken dialogue.",
+        });
+      }
+
+      const result = await analyzeTranscriptWithGemini({
+        rawTranscriptText,
+        title: safeTitle,
+        meetingDate: safeDate,
+        audioUrl: `/api/uploads/${finalName}`,
+        fileName: String(fileName || finalName),
+        fileSizeBytes: stat.size,
+        priorMeetings,
+      });
+
+      return res.json(result);
+    } catch (err) {
+      const parsed = parseGeminiError(err);
+      return res.status(parsed.status).json({ error: parsed.message });
+    }
+  });
+
+  // Standard direct upload endpoint (<= 25MB MP3/WAV)
   app.post("/api/meetings/analyze-audio", upload.single("audio"), async (req, res) => {
     if (!process.env.GEMINI_API_KEY) {
       return res.status(400).json({
@@ -809,7 +859,11 @@ async function startServer() {
 
     const filePath = req.file.path;
     const mimeType = getMimeType(filePath, req.file.mimetype);
-    const title = String(req.body.title || path.basename(req.file.originalname, path.extname(req.file.originalname)) || "Uploaded Meeting").trim();
+    const title = String(
+      req.body.title ||
+        path.basename(req.file.originalname, path.extname(req.file.originalname)) ||
+        "Uploaded Meeting"
+    ).trim();
     const meetingDate = /^\d{4}-\d{2}-\d{2}$/.test(String(req.body.meetingDate || ""))
       ? String(req.body.meetingDate)
       : new Date().toISOString().slice(0, 10);
@@ -820,65 +874,30 @@ async function startServer() {
         const parsed = JSON.parse(String(req.body.existingMeetings));
         if (Array.isArray(parsed)) priorMeetings = parsed;
       } catch {
-        // Ignore malformed optional comparison payload
+        // Ignore optional comparison parse errors
       }
     }
 
     try {
-      const { rawTranscriptText, inlineAudioBase64 } = await transcribeAudioFile(
-        filePath,
-        mimeType,
-        req.file.size
-      );
-
-      const extractionPrompt = `Meeting Title: ${title}
-Meeting Date: ${meetingDate} (${getDayName(meetingDate)})
-
-${
-  rawTranscriptText
-    ? `Here is the verbatim transcription from the audio recording:\n---\n${rawTranscriptText}\n---\n\nAnalyze the audio and transcription to produce the speaker-labeled transcript segments, decisions (detecting any reversals where a later statement overrides an earlier one), action items (with owners and relative dates resolved against ${meetingDate}), and open questions.`
-    : `Listen carefully to the attached audio recording and produce the speaker-labeled transcript segments in English/Hindi/Hinglish, decisions (detecting any reversals), action items (with owners and relative dates resolved against ${meetingDate}), and open questions.`
-}`;
-
-      const inputBlocks: any[] = [];
-      if (inlineAudioBase64) {
-        inputBlocks.push({
-          type: "audio",
-          mime_type: mimeType,
-          data: inlineAudioBase64,
+      const rawTranscriptText = await transcribeAudioFile(filePath, mimeType, req.file.size);
+      if (!rawTranscriptText) {
+        return res.status(400).json({
+          error:
+            "No audible speech could be transcribed from this audio file. Please upload a recording with spoken English, Hindi, or Hinglish dialogue.",
         });
       }
-      inputBlocks.push({ type: "text", text: extractionPrompt });
 
-      const interaction = await withRetry(() =>
-        ai.interactions.create({
-          model: "gemini-4-hydrogen",
-          input: inputBlocks,
-          system_instruction: buildExtractionSystemInstruction(meetingDate),
-          response_format: {
-            type: "text",
-            mime_type: "application/json",
-            schema: EXTRACTION_SCHEMA,
-          },
-          store: false,
-        })
-      );
-
-      const extracted = JSON.parse(interaction.output_text?.trim() || "{}");
-      const meeting = sanitizeExtractionToMeeting(extracted, {
+      const result = await analyzeTranscriptWithGemini({
+        rawTranscriptText,
         title,
         meetingDate,
         audioUrl: `/api/uploads/${req.file.filename}`,
         fileName: req.file.originalname,
         fileSizeBytes: req.file.size,
+        priorMeetings,
       });
 
-      let contradictions: CrossMeetingContradiction[] = [];
-      if (priorMeetings.length > 0) {
-        contradictions = await runCrossMeetingAnalysis(meeting, priorMeetings);
-      }
-
-      return res.json({ meeting, contradictions });
+      return res.json(result);
     } catch (err) {
       const parsed = parseGeminiError(err);
       return res.status(parsed.status).json({ error: parsed.message });
@@ -902,43 +921,16 @@ ${
       ? String(meetingDate)
       : new Date().toISOString().slice(0, 10);
     const safeTitle = String(title || "Meeting Analysis").trim();
+    const priorMeetings: MeetingRecord[] = Array.isArray(existingMeetings) ? existingMeetings : [];
 
     try {
-      const interaction = await withRetry(() =>
-        ai.interactions.create({
-          model: "gemini-4-hydrogen",
-          input: `Meeting Title: ${safeTitle}
-Meeting Date: ${safeDate} (${getDayName(safeDate)})
-
-Raw Transcript:
----
-${rawTranscript.trim()}
----
-
-Extract speaker-labeled transcript segments, decisions (with reversal detection), action items (resolving relative dates against ${safeDate}), and open questions. Every extracted item MUST include its verbatim quote and timestampSeconds.`,
-          system_instruction: buildExtractionSystemInstruction(safeDate),
-          response_format: {
-            type: "text",
-            mime_type: "application/json",
-            schema: EXTRACTION_SCHEMA,
-          },
-          store: false,
-        })
-      );
-
-      const extracted = JSON.parse(interaction.output_text?.trim() || "{}");
-      const meeting = sanitizeExtractionToMeeting(extracted, {
+      const result = await analyzeTranscriptWithGemini({
+        rawTranscriptText: rawTranscript.trim(),
         title: safeTitle,
         meetingDate: safeDate,
+        priorMeetings,
       });
-
-      const priorMeetings: MeetingRecord[] = Array.isArray(existingMeetings) ? existingMeetings : [];
-      let contradictions: CrossMeetingContradiction[] = [];
-      if (priorMeetings.length > 0) {
-        contradictions = await runCrossMeetingAnalysis(meeting, priorMeetings);
-      }
-
-      return res.json({ meeting, contradictions });
+      return res.json(result);
     } catch (err) {
       const parsed = parseGeminiError(err);
       return res.status(parsed.status).json({ error: parsed.message });
@@ -954,7 +946,9 @@ Extract speaker-labeled transcript segments, decisions (with reversal detection)
     }
     const { currentMeeting, priorMeetings } = req.body || {};
     if (!currentMeeting || !Array.isArray(priorMeetings) || priorMeetings.length === 0) {
-      return res.status(400).json({ error: "Provide at least two meetings to check cross-meeting memory." });
+      return res
+        .status(400)
+        .json({ error: "Provide at least two meetings to check cross-meeting memory." });
     }
     try {
       const contradictions = await runCrossMeetingAnalysis(currentMeeting, priorMeetings);
@@ -965,7 +959,7 @@ Extract speaker-labeled transcript segments, decisions (with reversal detection)
     }
   });
 
-  // Synthesize spoken audio evidence clip for demo/text-only meetings via Gemini TTS
+  // Synthesize spoken audio evidence clip via Gemini TTS
   app.post("/api/tts-evidence", async (req, res) => {
     if (!process.env.GEMINI_API_KEY) {
       return res.status(400).json({
@@ -1042,7 +1036,11 @@ Extract speaker-labeled transcript segments, decisions (with reversal detection)
       id: `disp-${Date.now()}-${crypto.randomUUID().slice(0, 5)}`,
       channel: safeChannel,
       owner,
-      recipient: recipient || (safeChannel === "whatsapp" ? "+91 98••• ••210" : `${owner.toLowerCase().replace(/\s+/g, ".")}@team.local`),
+      recipient:
+        recipient ||
+        (safeChannel === "whatsapp"
+          ? "+91 98••• ••210"
+          : `${owner.toLowerCase().replace(/\s+/g, ".")}@team.local`),
       meetingId: String(meetingId || ""),
       meetingTitle: String(meetingTitle || "Meeting"),
       sentAt: new Date().toISOString(),
@@ -1058,6 +1056,25 @@ Extract speaker-labeled transcript segments, decisions (with reversal detection)
     return res.json({ receipt });
   });
 
+  // Ensure unknown /api/* routes return JSON 404 (never HTML)
+  app.use("/api", (_req, res) => {
+    res.status(404).json({ error: "API endpoint not found." });
+  });
+
+  // Ensure ALL Express/Multer errors return JSON (never HTML <!DOCTYPE>)
+  app.use(
+    (
+      err: any,
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      const status = typeof err?.status === "number" ? err.status : 400;
+      const message = err?.message || "Unexpected server error while processing request.";
+      res.status(status).json({ error: message });
+    }
+  );
+
   if (process.env.NODE_ENV !== "production") {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
@@ -1068,7 +1085,7 @@ Extract speaker-labeled transcript segments, decisions (with reversal detection)
   } else {
     const distPath = path.resolve(process.cwd(), "dist");
     app.use(express.static(distPath));
-    app.get("/{*path}", (_req, res) => {
+    app.get("*", (_req, res) => {
       res.sendFile(path.join(distPath, "index.html"));
     });
   }

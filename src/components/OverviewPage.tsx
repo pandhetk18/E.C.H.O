@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { ArrowUpRight, FileAudio, Loader2, Sparkles, Upload } from "lucide-react";
 import type { CrossMeetingContradiction, MeetingRecord, WorkspacePage } from "../types";
 import { SAMPLE_HINGLISH_TRANSCRIPT } from "../data/demoMeetings";
+import { parseJsonResponse } from "../lib/api";
 
 interface OverviewPageProps {
   meetings: MeetingRecord[];
@@ -69,23 +70,61 @@ export function OverviewPage({
     if (!selectedFile) return;
     setError(null);
     setAnalyzing(true);
-    setProgressStep("Uploading audio & transcribing English / Hindi / Hinglish…");
+    const resolvedTitle = meetingTitle.trim() || selectedFile.name;
 
     try {
-      const form = new FormData();
-      form.append("audio", selectedFile);
-      form.append("title", meetingTitle.trim() || selectedFile.name);
-      form.append("meetingDate", meetingDate);
-      form.append("existingMeetings", JSON.stringify(meetings));
+      const CHUNK_THRESHOLD = 12 * 1024 * 1024; // Upload in 8MB chunks above 12MB to bypass proxy body limits
+      let data: { meeting: MeetingRecord; contradictions: CrossMeetingContradiction[] };
 
-      const res = await fetch("/api/meetings/analyze-audio", {
-        method: "POST",
-        body: form,
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Audio analysis failed.");
+      if (selectedFile.size > CHUNK_THRESHOLD) {
+        const CHUNK_SIZE = 8 * 1024 * 1024;
+        const totalChunks = Math.ceil(selectedFile.size / CHUNK_SIZE);
+        const uploadId = `up_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+        for (let i = 0; i < totalChunks; i++) {
+          setProgressStep(`Uploading audio chunk ${i + 1} of ${totalChunks}…`);
+          const start = i * CHUNK_SIZE;
+          const end = Math.min(selectedFile.size, start + CHUNK_SIZE);
+          const chunkForm = new FormData();
+          chunkForm.append("uploadId", uploadId);
+          chunkForm.append("chunkIndex", String(i));
+          chunkForm.append("chunk", selectedFile.slice(start, end), `chunk_${i}`);
+          const chunkRes = await fetch("/api/meetings/upload-chunk", {
+            method: "POST",
+            body: chunkForm,
+          });
+          await parseJsonResponse(chunkRes);
+        }
+
+        setProgressStep("Transcribing audio & extracting verified decisions…");
+        const finRes = await fetch("/api/meetings/analyze-chunked", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            uploadId,
+            fileName: selectedFile.name,
+            totalChunks,
+            title: resolvedTitle,
+            meetingDate,
+            existingMeetings: meetings,
+          }),
+        });
+        data = await parseJsonResponse(finRes);
+      } else {
+        setProgressStep("Uploading audio & transcribing English / Hindi / Hinglish…");
+        const form = new FormData();
+        form.append("audio", selectedFile);
+        form.append("title", resolvedTitle);
+        form.append("meetingDate", meetingDate);
+        form.append("existingMeetings", JSON.stringify(meetings));
+
+        const res = await fetch("/api/meetings/analyze-audio", {
+          method: "POST",
+          body: form,
+        });
+        data = await parseJsonResponse(res);
       }
+
       onMeetingAnalyzed(data.meeting, data.contradictions || []);
       setSelectedFile(null);
       setMeetingTitle("");
@@ -116,10 +155,10 @@ export function OverviewPage({
           existingMeetings: meetings,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Transcript analysis failed.");
-      }
+      const data = await parseJsonResponse<{
+        meeting: MeetingRecord;
+        contradictions: CrossMeetingContradiction[];
+      }>(res);
       onMeetingAnalyzed(data.meeting, data.contradictions || []);
       setMeetingTitle("");
     } catch (err) {

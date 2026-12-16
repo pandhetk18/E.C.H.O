@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Play, Volume2, X, Loader2, ExternalLink } from "lucide-react";
+import { parseJsonResponse } from "../lib/api";
 
 export interface EvidencePlaybackTarget {
   meetingTitle: string;
@@ -70,10 +71,7 @@ export function AudioEvidenceModal({
             speaker: target.speaker,
           }),
         });
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || "Unable to synthesize spoken evidence.");
-        }
+        const data = await parseJsonResponse<{ mimeType?: string; base64: string }>(res);
         if (cancelled) return;
         const dataUri = `data:${data.mimeType || "audio/wav"};base64,${data.base64}`;
         ttsCache.set(cacheKey, dataUri);

@@ -18,6 +18,7 @@ import type {
   MeetingRecord,
   ReviewItem,
 } from "../types";
+import { parseJsonResponse } from "../lib/api";
 
 type PlayFn = (item: {
   meetingTitle: string;
@@ -810,8 +811,7 @@ export function CrossMemoryView({
           priorMeetings: [mA],
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Cross-meeting check failed.");
+      const data = await parseJsonResponse<{ contradictions: CrossMeetingContradiction[] }>(res);
       onAddContradictions(data.contradictions || []);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to run cross-meeting comparison.");

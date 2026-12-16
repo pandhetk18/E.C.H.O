@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { Check, Loader2, Mail, MessageSquare, Play, Send, X } from "lucide-react";
 import type { ActionItem, DispatchReceipt, MeetingRecord } from "../types";
+import { parseJsonResponse } from "../lib/api";
 
 interface TaskDispatchModalProps {
   open: boolean;
@@ -63,8 +64,7 @@ export function TaskDispatchModal({
           tasks,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Dispatch failed");
+      const data = await parseJsonResponse<{ receipt: DispatchReceipt }>(res);
       onDispatched(data.receipt);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to dispatch tasks.");
