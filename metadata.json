@@ -1,0 +1,8 @@
+{
+  "name": "PS-1 — Proof-or-Silence",
+  "description": "Evidence-first Hinglish, Hindi, and English meeting intelligence that transcribes audio, resolves relative dates, detects reversals, and never shows an item without a timestamped quote.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
